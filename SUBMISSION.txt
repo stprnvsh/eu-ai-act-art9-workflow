@@ -1,0 +1,84 @@
+Task A, deep: EU AI Act Article 9 (risk management system) as a backend workflow for a risk team. A working slice in Python and FastAPI, a PostgreSQL schema, 85 tests, and a mutation check that removes each of 85 rules and confirms its test goes red. Built with Claude Code as my assistant, as the task allows.
+
+WHY ARTICLE 9, AND HOW I READ IT
+Article 9 binds every provider of a high-risk system. After the Digital Omnibus (Reg. 2026/1744) it applies from 2 December 2027 for Annex III systems; its wording is unchanged. 9(2) calls it "a continuous iterative process" over the whole lifecycle, so its steps are not workflow states: a team fills them in any order and goes round again. Each part of Article 9 is one of three things, and the API publishes the map (GET /v1/obligations/eu-ai-act/article-9, text verbatim from EUR-Lex, with a hash of it):
+- gate: submission is refused while it is unmet, with the paragraph's text and what is missing
+- signer: a judgement no rule can check, so the risk owner attests to it: 9(4) (balancing the Section 2 requirements) and the last subparagraph of 9(5) (the deployer's expected knowledge and context)
+- scope: 9(10), combining with risk management under other Union law, is not modelled
+Where the text is open, I chose:
+- 9(2)(d) names only point (a), but 9(5)(a) refers to all of paragraph 2. Every risk above the acceptance score needs a measure, whatever its context.
+- 9(3) narrows scope; it does not make a risk disappear. A risk set aside as not reasonably mitigable is retired with that basis, the signer acknowledges it, and it must reach deployers through Article 13 information.
+- 9(5) does not say acceptable to whom. The tenant's risk owners set the acceptance score and review interval, each cycle freezes them when it opens, and someone who did not prepare the cycle judges each residual and the overall residual.
+- 9(5)(a) sets an order: design first. A risk above the acceptance score needs a design measure or a stated reason why design cannot address it, which the signer acknowledges. Deployer information never counts as the design step.
+- 9(8) "prior defined metrics and probabilistic thresholds": the threshold and a confidence level are fixed before any result, and the confidence bound must pass, not the point estimate.
+
+1. DATA MODEL (schema.sql)
+- risk_policy: per tenant, acceptance score and review interval; set only by risk owners.
+- ai_system: name and intended purpose; changing the purpose needs a reason.
+- cycle: one pass for one system version. trigger: initial, substantial_modification, post_market_signal (must name its monitoring record) or periodic_review. Frozen when it opens: intended purpose, system version, acceptance criteria, Article 9 catalogue version. Also state, review_due and the 9(9) vulnerable-groups assessment.
+- risk: harms (health, safety, fundamental rights); context intended_use 9(2)(a), foreseeable_misuse 9(2)(b), post_market 9(2)(c) with source_ref; likelihood x severity; residual likelihood x severity, never above inherent (a CHECK), and justification; design_infeasible_reason; affects_vulnerable; retired reason and basis (entered_in_error, duplicate, outside_9_3).
+- measure: design 9(5)(a), mitigation 9(5)(b) or deployer_information 9(5)(c); evidence URI. measure_risk links use a composite foreign key, so a link stays inside one cycle.
+- test_plan: metric, kind (proportion or estimate), comparator, threshold, confidence, setting (lab, or real_world which must cite its Article 60 plan), withdrawn_reason.
+- test_result: estimate, bound, sample size, run_ref, voided_reason.
+- signoff, release, audit_event (hash chain per tenant; UNIQUE (tenant_id, prev_hash), so it cannot fork).
+
+2. STATES AND CORRECTIONS
+draft -> submitted -> approved, or -> changes_requested -> submitted. submitted -> draft is a recall, with a reason. A newer approval supersedes the old one. Only draft and changes_requested can be edited; in Postgres, triggers lock the content of any other cycle and refuse any other transition.
+Mistakes are corrected, never deleted: a risk is edited (old and new values in the trail; a new score clears the residual) or retired with a basis; a measure is relinked; evidence is replaced; a result is voided; a test plan is withdrawn. Each needs a reason and is put in front of the signer.
+
+3. GATES
+GET /v1/cycles/{id}/gaps and a refused submit (422) return each open paragraph:
+{"clause": "9(5)(a)", "requirement": "elimination or reduction of risks identified and evaluated pursuant to paragraph 2 in as far as technically feasible through adequate design and development of the high-risk AI system;", "detail": "risk risk-7bb0529214 'Scores reused for promotion decisions' has no design measure and no reason why design cannot address it"}
+- 9(1) every measure has evidence; the cycle was checked against the current catalogue
+- 9(2)(a) a risk under the intended purpose, and the purpose has not changed since the cycle opened
+- 9(2)(b) a risk under reasonably foreseeable misuse
+- 9(2)(c) a post-market cycle has a risk citing the record that opened it
+- 9(2)(d) every risk above the acceptance score has a measure; every measure addresses an active risk
+- 9(3) risks set aside reach deployers
+- 9(5)(a) design, or a reason
+- 9(5) every risk has a residual estimate; one above acceptable needs a justification
+- 9(5)(c) there is information for deployers
+- 9(6) every design or mitigation measure has a live test
+- 9(7) a real-world test cites its Article 60 plan
+- 9(8) the latest valid result of every live test passes on its bound
+- 9(9) minors and vulnerable groups are assessed, consistently with the risks in both directions
+
+4. 9(8) IN PRACTICE
+For a proportion, the pipeline sends successes and trials and the server computes a one-sided Wilson bound at the plan's confidence. 0 failures in 500 at 99 % gives an upper bound of 0.0107, which fails "<= 0.01"; 0 in 1,000 gives 0.0054 and passes. For other estimates, the pipeline sends estimate, bound and sample size, and a bound on the optimistic side is refused. Once a plan has results it cannot be changed (a trigger). Defining a second, lower threshold does not help: the failed plan still blocks. The only way out is to withdraw it with a reason the signer must acknowledge.
+
+5. SIGN-OFF (9(5): residual risk "judged to be acceptable")
+- Only a risk owner, and nobody who wrote to the cycle, including whoever opened or recalled it. Contributors come from the audit trail, not from a field someone can edit.
+- The signer sends the content hash of the version they reviewed; if the cycle has changed since, 409.
+- A rationale is required. To accept, they acknowledge by id every exception (retired risks, residuals above acceptable, risks handled without design, withdrawn tests, voided results) and attest to 9(4) and the last subparagraph of 9(5).
+- Gaps are checked again at acceptance, since the catalogue or the purpose may have changed after submission.
+- Acceptance sets review_due from the policy; the signer may set it sooner, never later. Reject sends the cycle back, and the same signer may judge the fixed version.
+
+6. LIFECYCLE
+GET /v1/systems/{id}/status lists what blocks release: no approved cycle, a purpose changed since, a changed catalogue, an overdue review. POST /v1/systems/{id}/releases is refused unless nothing blocks and the version is the one assessed. A post-market signal opens a new cycle on a released system. GET /v1/cycles/{id}/record returns the cycle with its audit trail, for the technical documentation (Annex IV point 5).
+
+7. AUDIT AND TENANTS
+Every write appends an event whose hash covers its body and the previous hash; GET /v1/audit/verify names the first broken event. In Postgres, audit events, sign-offs and releases refuse UPDATE and DELETE, and cycle content is never deleted. Every table has forced row-level security on app.tenant_id, failing closed, and the foreign keys carry tenant_id, so no row can point into another tenant. Another tenant's id is a 404. Auditors read everything and change nothing. Unknown JSON fields are refused, so "likelyhood" is an error, not a silent no-op.
+
+8. API
+GET  /v1/obligations/eu-ai-act/article-9
+PUT  /v1/policy
+POST /v1/systems;  PUT /v1/systems/{id}/intended-purpose;  GET .../status;  POST .../releases;  POST .../cycles
+GET  /v1/cycles/{id} (content_hash, gaps, attention_items, overall_residual);  GET .../gaps;  GET .../record
+POST .../risks;  PATCH .../risks/{rid};  POST .../risks/{rid}/retire;  PUT .../risks/{rid}/residual
+POST .../measures;  PUT .../measures/{mid}/risks;  PUT .../measures/{mid}/evidence
+PUT  .../vulnerable-groups
+POST .../test-plans;  POST .../test-plans/{pid}/results;  POST .../test-plans/{pid}/withdraw;  POST .../test-results/{tid}/void
+POST .../submit;  POST .../recall;  POST .../signoff
+GET  /v1/audit/events;  GET /v1/audit/verify
+
+9. TESTS
+85 tests, each named for the rule it checks. 68 go through the API as preparer, risk owner, auditor and another tenant, and cover the work and the mistakes: typos, wrong scores, duplicates, wrong links, wrong evidence, results recorded by mistake, submitting too early, signing your own work or a version you did not read, releasing an unassessed version or after the review date. 17 run against a real PostgreSQL, in a throwaway database as a non-owner role so row-level security applies.
+mutate.py then removes each of 85 rules and checks that its named test fails on an assertion, not in setup. 85 of 85.
+What the runs taught me: the first version caught 23 of 26. 9(1) and 9(6) had no test, and the cross-tenant foreign-key test also passed a schema that rejected every insert, so it got a positive control. Later, the rationale check was masked by pydantic and the release-ready check by the version check; each got its own case.
+
+10. CUT, AND NEXT
+- Data is in memory; schema.sql is the production model and is tested on its own. Next: a repository over it with the tenant set per transaction, and four-eyes enforced in SQL too.
+- Identity comes from headers here; in production, from the verified token.
+- Not modelled: 9(10) and crosswalks (ISO/IEC 42001 6.1.2, ISO 14971) on the same catalogue mechanism; the Article 73 serious-incident clock from a post-market signal; risk in money beside the ordinal score; an Annex IV export; evidence under a 10-year retention lock.
+- Periodic reviews are not yet required to look at post-market data (the wider reading of 9(2)(c)).
+- Next feature: an agent that drafts risks and misuse scenarios for a system, with citations, where a person accepts each one.
