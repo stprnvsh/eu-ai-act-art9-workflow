@@ -28,7 +28,7 @@ def test_a_risk_cannot_be_given_unknown_fields_or_edited_once_retired(api):
     assert api.status("PATCH", f"/v1/cycles/{cid}/risks/{r['id']}", {"score": 1}) == 422
     assert api.status("PATCH", f"/v1/cycles/{cid}/risks/{r['id']}", {"likelyhood": 5}) == 422, "a typo is not silently ignored"
     api.post(f"/v1/cycles/{cid}/risks/{r['id']}/retire", {"reason": "Duplicate of the bias risk", "basis": "duplicate"})
-    assert api.status("PATCH", f"/v1/cycles/{cid}/risks/{r['id']}", {"title": "x"}) == 422
+    assert api.status("PATCH", f"/v1/cycles/{cid}/risks/{r['id']}", {"title": "x"}) == 409, "retired is final"
 
 
 def test_a_risk_entered_by_mistake_is_retired_not_deleted(api):

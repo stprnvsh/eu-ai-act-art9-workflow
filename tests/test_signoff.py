@@ -1,6 +1,6 @@
 """9(5): who may judge residual risk acceptable, and what they must have seen and said."""
 
-from conftest import ANA, AUD, BEN, OLU, RIA, as_, approve, complete_cycle, plan, result, risk, signoff_body, submit
+from conftest import ADM, ANA, AUD, BEN, OLU, RIA, approve, complete_cycle, plan, result, risk, signoff_body, submit
 
 
 def sign(api, cid, body, who=RIA):
@@ -19,7 +19,7 @@ def test_a_second_person_approves_and_the_review_date_is_set(api):
 def test_only_a_risk_owner_signs(api):
     cid, _ = complete_cycle(api)
     body = signoff_body(submit(api, cid))
-    assert sign(api, cid, body, as_(user="zoe")).status_code == 403
+    assert sign(api, cid, body, BEN).status_code == 403, "a preparer"
     assert sign(api, cid, body, AUD).status_code == 403
 
 
@@ -27,7 +27,8 @@ def test_nobody_who_worked_on_the_cycle_signs_it(api):
     cid, x = complete_cycle(api)
     api.put(f"/v1/cycles/{cid}/risks/{x['misuse']['id']}/residual", {"likelihood": 1, "severity": 3}, who=RIA)
     body = signoff_body(submit(api, cid))
-    assert sign(api, cid, body, as_(user="ana", role="risk_owner")).status_code == 403, "the preparer, now in a risk owner role"
+    api.put("/v1/members/ana", {"name": "Ana", "role": "risk_owner"}, who=ADM)
+    assert sign(api, cid, body, ANA).status_code == 403, "the preparer, promoted to risk owner since"
     assert sign(api, cid, body, RIA).status_code == 403, "a risk owner who edited one estimate"
     assert sign(api, cid, body, OLU).status_code == 200
 
@@ -35,7 +36,7 @@ def test_nobody_who_worked_on_the_cycle_signs_it(api):
 def test_whoever_opened_or_recalled_the_cycle_is_a_contributor(api):
     cid, _ = complete_cycle(api)
     sub = submit(api, cid)
-    api.post(f"/v1/cycles/{cid}/recall", {"reason": "check one thing"}, who=as_(user="olu", role="risk_owner"))
+    api.post(f"/v1/cycles/{cid}/recall", {"reason": "check one thing"}, who=OLU)
     sub = submit(api, cid)
     assert sign(api, cid, signoff_body(sub), OLU).status_code == 403
     assert sign(api, cid, signoff_body(sub), RIA).status_code == 200
@@ -115,3 +116,18 @@ def test_acceptance_rechecks_gaps_that_arise_after_submission(api):
     api.put(f"/v1/systems/{sid}/intended-purpose", {"intended_purpose": "rank and reject applicants automatically", "reason": "product change"})
     r = sign(api, cid, signoff_body(sub))
     assert r.status_code == 422 and any(g["clause"] == "9(2)(a)" for g in r.json()["gaps"])
+
+
+def test_the_service_itself_refuses_a_blank_rationale(svc, api):
+    """The API trims text, but the rule belongs to sign-off: a direct caller gets the same refusal."""
+    from art9.service import Ctx
+    from art9.workflow import Invalid
+
+    cid, _ = complete_cycle(api)
+    sub = submit(api, cid)
+    body = signoff_body(sub)
+    try:
+        svc.sign_off(Ctx("acme", "ria", "risk_owner"), cid, "accept", " \t ", body["reviewed_hash"], body["acknowledged"], body["attestations"])
+        raise AssertionError("a blank rationale was accepted")
+    except Invalid:
+        pass

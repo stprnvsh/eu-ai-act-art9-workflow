@@ -195,3 +195,53 @@ def test_a_release_needs_an_approved_cycle_for_that_version(db):
     refused(db, insert.format(id="rel-2", v="2.4.0"), "needs an approved cycle")
     ok(db, insert.format(id="rel-3", v="2.3.0"))
     refused(db, "DELETE FROM release", "release is append-only")
+
+
+# added with the PostgreSQL-backed service ------------------------------------------
+
+def test_a_signoff_lands_only_on_a_submitted_cycle(db):
+    insert = "INSERT INTO signoff (tenant_id, cycle_id, decision, signed_by, rationale, reviewed_hash) VALUES ('acme', 'cyc-1', 'accept', '{who}', 'ok', 'h')"
+    refused(db, insert.format(who="ria"), "not submitted")
+    set_state(db, "submitted")
+    ok(db, insert.format(who="ria"))  # positive control
+    set_state(db, "approved")
+    refused(db, insert.format(who="olu"), "not submitted")
+
+
+def test_a_link_is_replaced_only_while_the_cycle_is_editable(db):
+    ok(db, "INSERT INTO measure_risk VALUES ('acme', 'cyc-1', 'msr-1', 'risk-1')")
+    ok(db, "DELETE FROM measure_risk WHERE measure_id = 'msr-1'")  # relinking a draft
+    ok(db, "INSERT INTO measure_risk VALUES ('acme', 'cyc-1', 'msr-1', 'risk-1')")
+    set_state(db, "submitted")
+    refused(db, "DELETE FROM measure_risk WHERE measure_id = 'msr-1'", "content is locked")
+
+
+def test_numbers_are_finite_and_proportions_lie_between_0_and_1(db):
+    plan = ("INSERT INTO test_plan (tenant_id, id, cycle_id, measure_id, metric, metric_kind, comparator, threshold, confidence, defined_by) "
+            "VALUES ('acme', '{id}', 'cyc-1', 'msr-1', 'm', '{kind}', '>=', {t}, 0.95, 'ana')")
+    ok(db, plan.format(id="tp-ok", kind="proportion", t="0.9"))  # positive control
+    refused(db, plan.format(id="tp-inf", kind="estimate", t="'-Infinity'"), "check constraint")
+    refused(db, plan.format(id="tp-nan", kind="estimate", t="'NaN'"), "check constraint")
+    refused(db, plan.format(id="tp-big", kind="proportion", t="1.5"), "check constraint")
+    res = ("INSERT INTO test_result (tenant_id, id, cycle_id, plan_id, estimate, bound, sample_size, run_ref) "
+           "VALUES ('acme', '{id}', 'cyc-1', 'tp-1', {e}, {b}, 1, 'ci')")
+    ok(db, res.format(id="tr-ok", e="0.5", b="0.4"))  # positive control
+    refused(db, res.format(id="tr-e", e="'Infinity'", b="0.4"), "check constraint")
+    refused(db, res.format(id="tr-n", e="'NaN'", b="0.4"), "check constraint")
+    refused(db, res.format(id="tr-b", e="0.5", b="'-Infinity'"), "check constraint")
+
+
+def test_a_cycle_is_abandoned_only_while_editable_and_with_a_reason(db):
+    refused(db, "UPDATE cycle SET state = 'abandoned' WHERE id = 'cyc-1'", "check constraint")
+    set_state(db, "submitted")
+    refused(db, "UPDATE cycle SET state = 'abandoned', abandoned_reason = 'x' WHERE id = 'cyc-1'", "cannot move from submitted to abandoned")
+    set_state(db, "draft")
+    ok(db, "UPDATE cycle SET state = 'abandoned', abandoned_reason = 'opened for the wrong system' WHERE id = 'cyc-1'")
+    refused(db, "UPDATE cycle SET state = 'draft' WHERE id = 'cyc-1'", "cannot move from abandoned to draft")
+
+
+def test_membership_stays_inside_its_tenant(db):
+    ok(db, "INSERT INTO member VALUES ('acme', 'ana', 'Ana', 'preparer', true)")
+    refused(db, "INSERT INTO member VALUES ('globex', 'mallory', 'M', 'admin', true)", "row-level security")
+    refused(db, "INSERT INTO member VALUES ('acme', 'bob', 'Bob', 'superuser', true)", "check constraint")
+    assert ok(db, "SELECT count(*) FROM member", tenant="globex") == "0"

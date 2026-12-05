@@ -48,8 +48,9 @@ class Invalid(WorkflowError):
 def gaps(c: Cycle, current_purpose: str | None = None) -> list[Gap]:
     out: list[Gap] = []
     risks = c.active_risks()
-    measures = list(c.measures.values())
-    live_plans = [p for p in c.plans.values() if p.withdrawn_reason is None]
+    measures = c.active_measures()
+    live_measure_ids = {m.id for m in measures}
+    live_plans = [p for p in c.plans.values() if p.withdrawn_reason is None and p.measure_id in live_measure_ids]
     acceptable = c.policy.acceptable_score
 
     if c.catalog_version != clauses.CATALOG_VERSION:
@@ -68,6 +69,8 @@ def gaps(c: Cycle, current_purpose: str | None = None) -> list[Gap]:
 
     active_ids = {r.id for r in risks}
     covered = {rid for m in measures for rid in m.risk_ids}
+    # only a design or mitigation measure, which 9(6) requires to be tested, can back a lower residual
+    reduced_by = {rid for m in measures if m.kind != MeasureKind.DEPLOYER_INFORMATION for rid in m.risk_ids}
     for r in risks:
         if r.score > acceptable and r.id not in covered:
             out.append(Gap("9(2)(d)", f"risk {r.id} '{r.title}' scores {r.score} and has no measure"))
@@ -78,6 +81,8 @@ def gaps(c: Cycle, current_purpose: str | None = None) -> list[Gap]:
             out.append(Gap("9(5)", f"risk {r.id}: residual risk not estimated"))
         elif r.residual_score > acceptable and not r.residual_justification:
             out.append(Gap("9(5)", f"risk {r.id}: residual score {r.residual_score} is above {acceptable} with no justification"))
+        if r.residual_score is not None and r.residual_score < r.score and r.id not in reduced_by:
+            out.append(Gap("9(5)", f"risk {r.id}: residual {r.residual_score} is below inherent {r.score}, but no design or mitigation measure addresses it"))
 
     told = {rid for m in measures if m.kind == MeasureKind.DEPLOYER_INFORMATION for rid in m.risk_ids}
     for r in c.risks.values():
@@ -124,6 +129,15 @@ def submit(c: Cycle, actor: str, current_purpose: str) -> None:
         raise GateFailed(open_gaps)
     c.state = State.SUBMITTED
     c.submitted_by = actor
+
+
+def abandon(c: Cycle, reason: str) -> None:
+    """Close a cycle opened by mistake or overtaken by events. It stays on record, with its reason."""
+    require_editable(c)
+    if not reason.strip():
+        raise Invalid("abandoning a cycle needs a reason")
+    c.state = State.ABANDONED
+    c.abandoned_reason = reason
 
 
 def recall(c: Cycle, reason: str) -> None:

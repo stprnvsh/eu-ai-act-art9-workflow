@@ -1,10 +1,21 @@
+import pathlib
+import shutil
+import subprocess
+import time
+import uuid
 from datetime import UTC, datetime, timedelta
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 
 from art9.api import create_app
+from art9.auth import TokenConfig
 from art9.service import Service
+from art9.store import MemoryStore, PgStore
+
+SCHEMA = pathlib.Path(__file__).parent.parent / "schema.sql"
 
 
 class Clock:
@@ -19,30 +30,113 @@ class Clock:
         self.t += timedelta(days=days)
 
 
+# --- identity: a test identity provider -----------------------------------------
+
+KEY = ec.generate_private_key(ec.SECP256R1())
+AUTH = TokenConfig(issuer="https://id.example.test", audience="art9", keys={"k1": KEY.public_key()})
+
+
+def token(user: str, tenant: str = "acme", *, key=KEY, kid="k1", algorithm="ES256", lifetime=300, **claims) -> str:
+    now = int(time.time())
+    body = {"iss": AUTH.issuer, "aud": AUTH.audience, "sub": user, "org_id": tenant, "iat": now, "exp": now + lifetime, **claims}
+    return jwt.encode({k: v for k, v in body.items() if v is not None}, key, algorithm=algorithm, headers={"kid": kid})
+
+
+class Who:
+    """A person signing in; a fresh token for every request. Their role comes from membership, not from here."""
+
+    def __init__(self, user: str, tenant: str = "acme"):
+        self.user, self.tenant = user, tenant
+
+    def headers(self) -> dict:
+        return {"Authorization": f"Bearer {token(self.user, self.tenant)}"}
+
+
+ANA = Who("ana")  # preparer
+BEN = Who("ben")  # second preparer
+RIA = Who("ria")  # risk owner, signs
+OLU = Who("olu")  # second risk owner
+AUD = Who("aud")  # auditor
+ADM = Who("adm")  # admin: manages people
+EVE = Who("eve", "globex")  # risk owner at another organisation
+
+PEOPLE = {
+    "acme": [("ana", "Ana", "preparer"), ("ben", "Ben", "preparer"), ("ria", "Ria", "risk_owner"),
+             ("olu", "Olu", "risk_owner"), ("aud", "Aud", "auditor"), ("adm", "Adm", "admin")],
+    "globex": [("eve", "Eve", "risk_owner")],
+}
+
+
+# --- stores: every service test runs on memory and on PostgreSQL ------------------
+
+def psql(db: str, sql: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-d", db, "-c", sql], capture_output=True, text=True)
+
+
+def pg_available() -> bool:
+    return shutil.which("psql") is not None and psql("postgres", "select 1").returncode == 0
+
+
+@pytest.fixture(scope="session")
+def pg_template():
+    """One database with the schema and a non-owner login role; each test gets a copy."""
+    if not pg_available():
+        pytest.skip("no local PostgreSQL")
+    suffix = uuid.uuid4().hex[:8]
+    tpl, role = f"art9_tpl_{suffix}", f"art9_app_{suffix}"
+    assert psql("postgres", f"CREATE DATABASE {tpl}").returncode == 0
+    try:
+        r = subprocess.run(["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", tpl, "-f", str(SCHEMA)], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        r = psql(tpl, f"CREATE ROLE {role} LOGIN; GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role}; "
+                      f"GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO {role};")
+        assert r.returncode == 0, r.stderr
+        yield tpl, role
+    finally:
+        psql("postgres", f"DROP DATABASE IF EXISTS {tpl} WITH (FORCE)")
+        psql("postgres", f"DROP ROLE IF EXISTS {role}")
+
+
+@pytest.fixture
+def pg_db(pg_template):
+    tpl, role = pg_template
+    name = f"art9_t_{uuid.uuid4().hex[:8]}"
+    assert psql("postgres", f"CREATE DATABASE {name} TEMPLATE {tpl}").returncode == 0
+    try:
+        yield name, role
+    finally:
+        psql("postgres", f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+
+
+@pytest.fixture(params=["memory", "postgres"])
+def store(request):
+    if request.param == "memory":
+        yield MemoryStore()
+        return
+    name, role = request.getfixturevalue("pg_db")
+    s = PgStore(f"dbname={name} user={role}")
+    s.dbname = name
+    yield s
+    s.close()
+
+
 @pytest.fixture
 def clock():
     return Clock()
 
 
 @pytest.fixture
-def svc(clock):
-    return Service(clock=clock)
+def svc(clock, store):
+    s = Service(clock=clock, store=store)
+    for tenant, people in PEOPLE.items():
+        for user, name, role in people:
+            s.provision(tenant, user, name, role)
+    return s
 
 
 @pytest.fixture
 def client(svc):
-    return TestClient(create_app(svc))
-
-
-def as_(tenant="acme", user="ana", role="preparer"):
-    return {"X-Tenant": tenant, "X-User": user, "X-Role": role}
-
-
-ANA = as_(user="ana")  # preparer
-BEN = as_(user="ben")  # second preparer
-RIA = as_(user="ria", role="risk_owner")  # signer
-OLU = as_(user="olu", role="risk_owner")  # second signer
-AUD = as_(user="aud", role="auditor")
+    return TestClient(create_app(svc, AUTH))
 
 
 class Api:
@@ -52,7 +146,9 @@ class Api:
         self.c, self.who = client, who
 
     def call(self, method, path, body=None, who=None):
-        return self.c.request(method, path, json=body, headers=who or self.who)
+        who = who or self.who
+        headers = who.headers() if isinstance(who, Who) else who
+        return self.c.request(method, path, json=body, headers=headers)
 
     def _ok(self, r):
         assert r.status_code in (200, 201), (r.status_code, r.json())

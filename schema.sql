@@ -11,7 +11,19 @@
 CREATE TABLE risk_policy (
   tenant_id            text PRIMARY KEY,
   acceptable_score     smallint NOT NULL CHECK (acceptable_score BETWEEN 1 AND 25),
-  review_interval_days integer NOT NULL CHECK (review_interval_days BETWEEN 1 AND 3650)
+  review_interval_days integer NOT NULL CHECK (review_interval_days BETWEEN 1 AND 3650),
+  min_confidence       double precision NOT NULL CHECK (min_confidence > 0.5 AND min_confidence < 1)
+);
+
+-- Who belongs to the organisation, in which role. user_id is the identity provider's stable subject.
+-- Changes are not deleted rows but updates, each one in the audit trail.
+CREATE TABLE member (
+  tenant_id text NOT NULL,
+  user_id   text NOT NULL,
+  name      text NOT NULL,
+  role      text NOT NULL CHECK (role IN ('admin', 'preparer', 'risk_owner', 'auditor')),
+  active    boolean NOT NULL DEFAULT true,
+  PRIMARY KEY (tenant_id, user_id)
 );
 
 CREATE TABLE ai_system (
@@ -33,17 +45,21 @@ CREATE TABLE cycle (
   system_version       text NOT NULL,                  -- the version assessed; releases must match it
   acceptable_score     smallint NOT NULL,              -- acceptance criteria fixed when the cycle opened
   review_interval_days integer NOT NULL,
+  min_confidence       double precision NOT NULL DEFAULT 0.9,
   created_by           text NOT NULL,
   state                text NOT NULL DEFAULT 'draft'
-                       CHECK (state IN ('draft', 'submitted', 'changes_requested', 'approved', 'superseded')),
+                       CHECK (state IN ('draft', 'submitted', 'changes_requested', 'approved', 'superseded', 'abandoned')),
   submitted_by         text,
   approved_at          timestamptz,
   review_due           timestamptz,
+  abandoned_reason     text,
   vulnerable           jsonb,                          -- the 9(9) assessment
+  ord                  bigint GENERATED ALWAYS AS IDENTITY,
   PRIMARY KEY (tenant_id, id),
   FOREIGN KEY (tenant_id, system_id) REFERENCES ai_system (tenant_id, id),
   CHECK (trigger <> 'post_market_signal' OR trigger_ref IS NOT NULL),
-  CHECK (state <> 'approved' OR (approved_at IS NOT NULL AND review_due IS NOT NULL))
+  CHECK (state <> 'approved' OR (approved_at IS NOT NULL AND review_due IS NOT NULL)),
+  CHECK (state <> 'abandoned' OR coalesce(length(trim(abandoned_reason)), 0) > 0)  -- NULL must not pass
 );
 CREATE UNIQUE INDEX one_open_cycle_per_system ON cycle (tenant_id, system_id) WHERE state IN ('draft', 'submitted', 'changes_requested');
 CREATE UNIQUE INDEX one_approved_cycle_per_system ON cycle (tenant_id, system_id) WHERE state = 'approved';
@@ -65,6 +81,7 @@ CREATE TABLE risk (
   residual_justification   text,
   retired_reason           text,
   retired_basis            text CHECK (retired_basis IN ('entered_in_error', 'duplicate', 'outside_9_3')),
+  ord                      bigint GENERATED ALWAYS AS IDENTITY,
   PRIMARY KEY (tenant_id, id),
   FOREIGN KEY (tenant_id, cycle_id) REFERENCES cycle (tenant_id, id),
   CHECK (context <> 'post_market' OR source_ref IS NOT NULL),
@@ -80,6 +97,8 @@ CREATE TABLE measure (
   kind         text NOT NULL CHECK (kind IN ('design', 'mitigation', 'deployer_information')),  -- 9(5)(a), (b), (c)
   description  text NOT NULL,
   evidence_uri text,
+  withdrawn_reason text CHECK (length(trim(withdrawn_reason)) > 0),
+  ord          bigint GENERATED ALWAYS AS IDENTITY,
   PRIMARY KEY (tenant_id, id),
   UNIQUE (tenant_id, cycle_id, id),
   FOREIGN KEY (tenant_id, cycle_id) REFERENCES cycle (tenant_id, id)
@@ -105,16 +124,18 @@ CREATE TABLE test_plan (
   metric           text NOT NULL,
   metric_kind      text NOT NULL CHECK (metric_kind IN ('proportion', 'estimate')),
   comparator       text NOT NULL CHECK (comparator IN ('>=', '<=')),
-  threshold        double precision NOT NULL,
-  confidence       double precision NOT NULL CHECK (confidence >= 0.5 AND confidence < 1),
+  threshold        double precision NOT NULL CHECK (threshold NOT IN ('Infinity', '-Infinity', 'NaN')),
+  confidence       double precision NOT NULL CHECK (confidence > 0.5 AND confidence < 1),
   setting          text NOT NULL DEFAULT 'lab' CHECK (setting IN ('lab', 'real_world')),
   art60_ref        text,
   defined_by       text NOT NULL,
   defined_at       timestamptz NOT NULL DEFAULT now(),
   withdrawn_reason text,
+  ord              bigint GENERATED ALWAYS AS IDENTITY,
   PRIMARY KEY (tenant_id, id),
   UNIQUE (tenant_id, cycle_id, id),
   FOREIGN KEY (tenant_id, cycle_id, measure_id) REFERENCES measure (tenant_id, cycle_id, id),
+  CHECK (metric_kind <> 'proportion' OR threshold BETWEEN 0 AND 1),
   CHECK (setting <> 'real_world' OR art60_ref IS NOT NULL)  -- 9(7)
 );
 
@@ -123,12 +144,13 @@ CREATE TABLE test_result (
   id            text NOT NULL,
   cycle_id      text NOT NULL,
   plan_id       text NOT NULL,
-  estimate      double precision NOT NULL,
-  bound         double precision NOT NULL,             -- one-sided bound at the plan's confidence
+  estimate      double precision NOT NULL CHECK (estimate NOT IN ('Infinity', '-Infinity', 'NaN')),
+  bound         double precision NOT NULL CHECK (bound NOT IN ('Infinity', '-Infinity', 'NaN')),  -- one-sided, at the plan's confidence
   sample_size   integer NOT NULL CHECK (sample_size > 0),
   run_ref       text NOT NULL,                         -- the CI run or notebook commit that produced it
   recorded_at   timestamptz NOT NULL DEFAULT now(),
   voided_reason text,
+  ord           bigint GENERATED ALWAYS AS IDENTITY,
   PRIMARY KEY (tenant_id, id),
   FOREIGN KEY (tenant_id, cycle_id, plan_id) REFERENCES test_plan (tenant_id, cycle_id, id)
 );
@@ -184,18 +206,32 @@ BEGIN
 END $$;
 
 -- Content of a cycle: never deleted, and frozen once the cycle leaves draft or changes_requested.
+-- The one exception is a link between a measure and a risk, which relinking replaces; the trail keeps both.
 CREATE FUNCTION cycle_content_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
   row_ record;
   st text;
 BEGIN
-  IF TG_OP = 'DELETE' THEN
+  IF TG_OP = 'DELETE' AND TG_TABLE_NAME <> 'measure_risk' THEN
     RAISE EXCEPTION '% rows are never deleted: retire, withdraw or void instead', TG_TABLE_NAME;
   END IF;
-  row_ := NEW;
+  IF TG_OP = 'DELETE' THEN
+    row_ := OLD;
+  ELSE
+    row_ := NEW;
+  END IF;
   SELECT state INTO st FROM cycle WHERE tenant_id = row_.tenant_id AND id = row_.cycle_id;
   IF st NOT IN ('draft', 'changes_requested') THEN
     RAISE EXCEPTION 'cycle % is %: its content is locked', row_.cycle_id, st;
+  END IF;
+  RETURN row_;
+END $$;
+
+-- A sign-off lands on a submitted cycle only, so two signers acting at once cannot both sign.
+CREATE FUNCTION signoff_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM cycle c WHERE c.tenant_id = NEW.tenant_id AND c.id = NEW.cycle_id AND c.state = 'submitted') THEN
+    RAISE EXCEPTION 'cycle % is not submitted: it cannot be signed', NEW.cycle_id;
   END IF;
   RETURN NEW;
 END $$;
@@ -224,15 +260,16 @@ END $$;
 CREATE FUNCTION cycle_transition() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF (NEW.system_id, NEW.trigger, NEW.trigger_ref, NEW.catalog_version, NEW.intended_purpose, NEW.system_version,
-      NEW.acceptable_score, NEW.review_interval_days, NEW.created_by)
+      NEW.acceptable_score, NEW.review_interval_days, NEW.min_confidence, NEW.created_by)
      IS DISTINCT FROM
      (OLD.system_id, OLD.trigger, OLD.trigger_ref, OLD.catalog_version, OLD.intended_purpose, OLD.system_version,
-      OLD.acceptable_score, OLD.review_interval_days, OLD.created_by) THEN
+      OLD.acceptable_score, OLD.review_interval_days, OLD.min_confidence, OLD.created_by) THEN
     RAISE EXCEPTION 'cycle % keeps what it was opened with', OLD.id;
   END IF;
   IF NEW.state IS DISTINCT FROM OLD.state AND (OLD.state, NEW.state) NOT IN (
        ('draft', 'submitted'), ('changes_requested', 'submitted'), ('submitted', 'draft'),
-       ('submitted', 'approved'), ('submitted', 'changes_requested'), ('approved', 'superseded')) THEN
+       ('submitted', 'approved'), ('submitted', 'changes_requested'), ('approved', 'superseded'),
+       ('draft', 'abandoned'), ('changes_requested', 'abandoned')) THEN
     RAISE EXCEPTION 'cycle % cannot move from % to %', OLD.id, OLD.state, NEW.state;
   END IF;
   IF OLD.state NOT IN ('draft', 'changes_requested') AND NEW.vulnerable IS DISTINCT FROM OLD.vulnerable THEN
@@ -254,6 +291,7 @@ END $$;
 CREATE TRIGGER audit_append_only BEFORE UPDATE OR DELETE ON audit_event FOR EACH ROW EXECUTE FUNCTION append_only();
 CREATE TRIGGER audit_no_truncate BEFORE TRUNCATE ON audit_event FOR EACH STATEMENT EXECUTE FUNCTION append_only();
 CREATE TRIGGER signoff_append_only BEFORE UPDATE OR DELETE ON signoff FOR EACH ROW EXECUTE FUNCTION append_only();
+CREATE TRIGGER signoff_on_submitted BEFORE INSERT ON signoff FOR EACH ROW EXECUTE FUNCTION signoff_guard();
 CREATE TRIGGER release_append_only BEFORE UPDATE OR DELETE ON release FOR EACH ROW EXECUTE FUNCTION append_only();
 CREATE TRIGGER release_needs_approval BEFORE INSERT ON release FOR EACH ROW EXECUTE FUNCTION release_guard();
 CREATE TRIGGER cycle_moves BEFORE UPDATE ON cycle FOR EACH ROW EXECUTE FUNCTION cycle_transition();
@@ -268,7 +306,7 @@ BEGIN
     EXECUTE format('CREATE TRIGGER %I BEFORE INSERT OR UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION cycle_content_guard()',
                    t || '_cycle_content', t);
   END LOOP;
-  FOREACH t IN ARRAY ARRAY['risk_policy', 'ai_system', 'cycle', 'risk', 'measure', 'measure_risk', 'test_plan',
+  FOREACH t IN ARRAY ARRAY['risk_policy', 'member', 'ai_system', 'cycle', 'risk', 'measure', 'measure_risk', 'test_plan',
                            'test_result', 'signoff', 'release', 'audit_event'] LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);

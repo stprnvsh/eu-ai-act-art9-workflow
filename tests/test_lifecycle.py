@@ -74,7 +74,7 @@ def test_acceptance_criteria_belong_to_risk_owners_and_open_cycles_keep_theirs(a
 
     new_cid, _ = complete_cycle(api)
     cyc = api.get(f"/v1/cycles/{new_cid}")
-    assert cyc["policy"] == {"acceptable_score": 4, "review_interval_days": 180}
+    assert cyc["policy"] == {"acceptable_score": 4, "review_interval_days": 180, "min_confidence": 0.9}
     assert any(g["clause"] == "9(5)" for g in cyc["gaps"]), "the bias residual of 6 is now above 4"
 
 

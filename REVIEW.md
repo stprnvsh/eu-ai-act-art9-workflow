@@ -1,6 +1,6 @@
 # Review: Article 9 as a workflow for a risk team
 
-Date: 5 December 2026. Covers the code in this folder (`art9/`, `schema.sql`, `tests/`, `mutate.py`).
+Date: 5 December 2026, second pass the same day. Covers the code in this folder (`art9/`, `schema.sql`, `tests/`, `mutate.py`).
 
 ## 1. What was asked
 
@@ -18,6 +18,15 @@ For this review the scope was:
 4. Look at how companies and tools handle Article 9 in practice.
 5. Review the code against all of that.
 6. Make the tests cover every workflow a person can follow and every mistake a person can make.
+
+That review ended with four things the tests did not cover:
+
+- two people acting at the same moment;
+- the service writing to PostgreSQL;
+- real login tokens;
+- staff turnover.
+
+A second pass tested each of the four, fixed what the tests exposed, and searched for anything else left untested. Section 6 reports it.
 
 ## 2. Where Article 9 stands today
 
@@ -64,6 +73,7 @@ For this review the scope was:
   - Approval sets `review_due` from the tenant's policy, or sooner if the signer asks.
   - Once that date has passed, releasing the system is refused until a new cycle is approved.
   - A system has one open cycle at a time.
+  - A cycle that events have overtaken, for example by a new intended purpose, can be **abandoned** with a reason while it is editable. It stays in the record.
 
 ### 9(2)(a): identify and analyse known and reasonably foreseeable risks to health, safety or fundamental rights under the intended purpose
 
@@ -167,6 +177,7 @@ For this review the scope was:
 - **Code (gate)**
   - At least one `deployer_information` measure, with evidence.
   - Information measures do not count toward 9(5)(a), and they need no test.
+  - Information alone cannot lower a risk. A residual below the inherent score needs a design or mitigation measure on that risk.
 - **Limit.** Training is not modelled as its own kind.
 
 ### 9(5), last subparagraph: consider the deployer's expected knowledge, experience, education and training, and the context of use
@@ -196,6 +207,8 @@ For this review the scope was:
   - **"In any event prior to"** placing on the market: an untested version must not ship.
 - **Code (gate)**
   - A plan fixes metric, comparator, threshold and confidence before any result.
+  - The confidence must be at least the tenant's minimum. That minimum is 0.9 by default, must be above 0.5, and is frozen into each cycle. At 0.5 the bound equals the estimate, so the test would prove nothing.
+  - A proportion's threshold must lie between 0 and 1. A threshold of −5 or 7.5 would make the test pass trivially.
   - Once a plan has results it cannot be changed (SQL trigger). It can only be withdrawn with a reason, which the signer must acknowledge.
   - Defining a second, lower threshold does not hide the failed plan: the failed plan still blocks.
   - The **bound passes**, not the point estimate:
@@ -238,7 +251,7 @@ For this review the scope was:
 - **Medical devices** run one ISO 14971 process and add the AI-specific parts (MDCG 2025-6).
 - **Open-source tools:**
   - RiskForge keeps a hash-chained `audit.jsonl`, but its actors are self-declared, so the chain proves order, not who acted.
-  - This slice takes identity from the request context, never from the body, and draws the list of contributors to a cycle from the audit trail.
+  - This slice takes identity from a verified token, never from the body, and takes roles from its own membership list. It draws the list of contributors to a cycle from the audit trail.
 - **Recurring failures** reported in practice, and the control for each here:
 
   | Failure in practice | Control in this slice |
@@ -278,9 +291,135 @@ The first version had 22 tests and 26 mutations. It covered the main gates and t
 | 18 | A whitespace-only rationale passed | `rationale.strip()` checked |
 | 19 | Mutation testing found 3 untested rules, including a foreign-key test that a broken schema also passed | tests added; positive control (same-tenant insert must succeed first) |
 
-## 6. Test matrix: what people do and what goes wrong
+## 6. Second review: the four untested areas, and what else was missing
 
-85 tests: 68 run against the API, and 17 against a real PostgreSQL, in a throwaway database with a non-owner role so row-level security applies. Each test name says the rule it checks.
+### 6.1 Two people acting at the same moment
+
+- **Before.**
+  - The service read, checked and wrote with no lock and no transaction.
+  - Python 3.14 runs here without the GIL, so two requests really do run at once.
+- **Change.** Every request is one unit of work for one tenant ([`art9/store.py`](art9/store.py)):
+  - **Writes are serialized per tenant.** Memory uses a lock. PostgreSQL uses a transaction-scoped advisory lock keyed on the tenant, so separate processes queue too.
+  - **Reads see one consistent state.** Memory takes the lock. PostgreSQL uses a `REPEATABLE READ, READ ONLY` transaction.
+  - **A failed write leaves nothing behind.** Memory restores its copy; PostgreSQL rolls back. That includes a write whose audit event fails.
+  - **Membership is checked again inside the unit**, so a removal that commits first wins.
+- **Tests** ([`tests/test_concurrency.py`](tests/test_concurrency.py)).
+  - Each race holds the first request just after its check and before its write, lets the second person act, then lets the first finish.
+  - The races:
+    - two people open a cycle for the same system;
+    - two risk owners sign the same cycle, one accepting and one rejecting;
+    - several people write at once, and the audit chain must stay one unbroken chain;
+    - an edit races a submission;
+    - people read while others write;
+    - several people use the API in parallel threads.
+  - Each race runs on both stores. On PostgreSQL the transactions are real and concurrent.
+- **Evidence the tests bite.** With both locks removed, 10 of the 12 runs fail:
+  - two open cycles for one system;
+  - a double sign-off;
+  - a broken or conflicting audit chain;
+  - an edit landing in a cycle after it was submitted, on PostgreSQL too;
+  - readers crashing while others write.
+
+  The two runs that still pass are on PostgreSQL, where the unique index and the sign-off trigger stop the race on their own.
+
+### 6.2 The service writing to PostgreSQL
+
+- **Before.** The service kept its data in memory, and `schema.sql` was tested on its own.
+- **Change.** `PgStore` runs each unit as one transaction:
+  - It connects as a non-owner role and sets `app.tenant_id` inside the transaction, so row-level security applies to the service's own queries.
+  - Changes are written at the end of the unit, in an order the triggers accept: a superseded cycle before the new approval, and sign-off rows before the state change.
+  - A refusal by a constraint or trigger becomes a 409.
+- **Tests.** Every API test runs twice, once per store: 118 tests × 2, plus the 22 schema tests.
+- **What running on PostgreSQL found:**
+  - **Relinking a measure was refused.** The delete guard refused every delete, and relinking deletes the old link. A link can now be deleted only while its cycle is editable, and a test covers that.
+  - **Rows came back in no fixed order.** SQL rows have no natural order. Each content table now has an `ord` identity column, so a cycle reads back in the order it was written.
+  - **The abandon reason was not enforced.** The CHECK on it let NULL through, because `length(trim(NULL))` is NULL. Fixed with `coalesce`.
+- **New rules, held by the database too:**
+  - a sign-off lands only on a submitted cycle (a trigger);
+  - numbers are finite, and proportions lie between 0 and 1;
+  - abandoning needs a reason, and is allowed only from an editable state;
+  - roles are a closed list;
+  - membership is under row-level security.
+
+### 6.3 Real login tokens
+
+- **Before.** Tenant, user and role came from `X-Tenant`, `X-User` and `X-Role` headers.
+- **Change** ([`art9/auth.py`](art9/auth.py)). Every request needs a bearer token from the organisation's identity provider.
+  - **Signature.** ES256 or RS256, checked against the provider's keys, looked up by key id.
+  - **Claims.** Issuer and audience must match. `exp`, `iat` and `sub` are required. The lifetime is at most one hour, with 30 seconds of leeway.
+  - **Who and where.** The tenant is the `org_id` claim, and the person is `sub`.
+  - **The role is never read from the token.** It comes from the organisation's membership list in the app.
+  - **No keys means no access.** Without a configured key set, the app refuses everyone.
+- **Tests** ([`tests/test_tokens.py`](tests/test_tokens.py)):
+  - 13 kinds of bad token:
+    - signed by another key;
+    - an unknown key id;
+    - expired;
+    - not valid yet;
+    - issued in the future;
+    - from another issuer;
+    - for another audience;
+    - with no expiry;
+    - with no subject;
+    - with no organisation;
+    - living too long;
+    - with the payload swapped;
+    - not a token at all.
+  - An unsigned token (`alg: none`), and HS256 signed with the public key as the secret.
+  - Headers cannot override the token's organisation.
+  - A valid token for someone outside the organisation gets 403.
+  - A role claimed in the token grants nothing.
+
+### 6.4 Staff turnover
+
+- **Members.** A member is admin, preparer, risk owner or auditor.
+  - Admins manage members through `PUT /v1/members/{user_id}`.
+  - Every change is in the audit trail, with the values before and after.
+- **Changes apply on the next request.** Removing someone, or changing their role, takes effect immediately, even if their token has not expired. Membership is checked inside every unit of work.
+- **Admins manage people, not risk.** They do no risk work and sign nothing, and they cannot change their own access.
+- **People are their subject.** A person is identified by the provider's `sub`, never by name, so a second "Ana" is a different person.
+- **Tests** ([`tests/test_people.py`](tests/test_people.py)):
+  - someone who leaves is refused on their next request, and also between signing in and writing;
+  - the work and signatures of people who left stay valid, and the system can still be released;
+  - another risk owner takes over a review from someone who left;
+  - a demoted risk owner cannot sign;
+  - someone who comes back in a new role still counts as a contributor to the cycles they worked on;
+  - only admins manage people.
+
+### 6.5 What else was missing
+
+A separate reviewer probed a copy of the code through the API. Each finding below was reproduced, then fixed, then given a test (mostly in [`tests/test_inputs.py`](tests/test_inputs.py)).
+
+| # | Found | Fix |
+|---|---|---|
+| 1 | An explicit `null` in a risk PATCH was stored (200), and every later read or submit of the cycle failed with a 500 | nulls refused for required fields (422); nothing changes |
+| 2 | A PATCH refused with 422 still left its changes behind, with no audit event | changes are validated on a copy and applied only when valid |
+| 3 | `-Infinity`, `NaN` or `1e999` as a threshold were stored and passed the gate. The cycle could reach approval while every response was a 500 | finite numbers only (422), plus finite CHECKs in SQL; the 422 response no longer echoes the input |
+| 4 | The test gate could be satisfied trivially: a proportion threshold of −5 or 7.5, or a confidence of 0.5, where the bound equals the estimate | proportion thresholds in [0, 1]; confidence at least the policy minimum, 0.9 by default and always above 0.5 |
+| 5 | Whitespace-only text satisfied every gate, through to an approved and released cycle | text is trimmed and NFC-normalised; blank text and control characters are refused |
+| 6 | Retiring a risk again with another basis erased its 9(3) duty to inform deployers. A second void or withdrawal replaced the reason the signer had acknowledged | retired, voided and withdrawn are final (409) |
+| 7 | A residual could be set on a retired risk | 409 |
+| 8 | No way out of two ordinary mistakes: a cycle overtaken by a new purpose, and a measure added by mistake | abandon a cycle with a reason while editable; withdraw a measure with a reason, which the signer sees |
+| 9 | Deployer information alone could cover high risks, lower their residuals to 1 × 1 and pass with no test at all | a residual below inherent needs a design or mitigation measure on that risk |
+| 10 | Very large inputs: a 5 MB title or 100,000 risk ids were accepted, and a 400-digit `trials` crashed with a 500 | sizes bounded; integers capped |
+| 11 | `true` was stored as likelihood 1, and `"3"` as 3 | strict integers and booleans |
+| 12 | Duplicate harms and links were stored twice | stored once |
+| 13 | Two cycles with the same content had the same hash, so a reviewed hash could be replayed on the other cycle | the hash includes the cycle and system ids |
+| 14 | Deleting the last events of the trail went unnoticed: verify still said intact | verify takes a head kept elsewhere (sequence and hash) and reports `missing` or `differs`. A test also shows the limit: a trail rewritten from some point on is self-consistent, and only a head kept from after that point reveals it |
+
+Also pinned with tests, because they were correct but untested:
+
+- A review cannot be set 0 days or −3 days ahead.
+- Near-miss release versions such as `"v2.3.0"`, `"2.3.0 x"` and full-width digits are refused.
+- The hash moves with every field the signer judges.
+- Withdrawing the only tested measure reopens 9(2)(d) and 9(5)(a).
+- A release stays possible while a new cycle is open, because the approved cycle remains the current assessment until a new one is approved.
+
+Left as is: the same version can be released twice. That gives two release records, which is accurate if a version really is shipped twice.
+
+## 7. Test matrix: what people do and what goes wrong
+
+140 tests: 118 run through the API (or the service) against both stores, which makes 236 runs, and 22 run directly against PostgreSQL's schema. That is 258 runs in all. The PostgreSQL runs use a throwaway database and a non-owner role, so row-level security applies. Each test name says the rule it checks.
 
 ### Preparer (risk team): doing the work
 
@@ -304,7 +443,7 @@ The first version had 22 tests and 26 mutations. It covered the main gates and t
 |---|---|---|
 | Typo in a risk | PATCH; old and new values kept in the trail | `test_corrections::test_a_typo_in_a_risk_is_fixed_and_the_old_text_kept_in_the_trail` |
 | Wrong likelihood or severity | fixed; residual cleared, so it must be estimated again | `test_corrections::test_changing_likelihood_or_severity_clears_the_residual_estimate` |
-| Misspelt field, or editing a retired risk | 422 | `test_corrections::test_a_risk_cannot_be_given_unknown_fields_or_edited_once_retired` |
+| Misspelt field, or editing a retired risk | 422; 409 | `test_corrections::test_a_risk_cannot_be_given_unknown_fields_or_edited_once_retired` |
 | Risk entered by mistake or twice | retired with basis and reason, never deleted | `test_corrections::test_a_risk_entered_by_mistake_is_retired_not_deleted`, `test_retiring_needs_a_reason_and_a_basis` |
 | Retiring the only risk a measure covers | measure shows as orphaned | `test_corrections::test_retiring_the_only_risk_a_measure_addresses_leaves_the_measure_orphaned` |
 | Measure linked to the wrong risk | relinked; links outside the cycle refused | `test_corrections::test_a_measure_linked_to_the_wrong_risk_is_relinked`, `test_a_measure_cannot_link_to_a_risk_outside_its_cycle` |
@@ -317,6 +456,9 @@ The first version had 22 tests and 26 mutations. It covered the main gates and t
 | Records a result on a withdrawn plan | refused | `test_gates::test_a_withdrawn_plan_takes_no_more_results` |
 | Works on an old catalogue, or after the purpose changed | gap | `test_gates::test_a_cycle_checked_against_an_older_catalogue_must_be_rechecked`, `test_a_changed_intended_purpose_reopens_9_2_a` |
 | Drops a paragraph from the coverage map | test fails | `test_gates::test_every_paragraph_of_article_9_is_accounted_for` |
+| Lowers a residual with deployer information alone | gap under 9(5) | `test_gates::test_information_alone_cannot_lower_a_residual` |
+| Purpose changes while a cycle is open | cycle abandoned with a reason, new one opened | `test_inputs::test_a_cycle_overtaken_by_a_new_purpose_is_abandoned_and_a_new_one_opened`, `test_a_submitted_cycle_is_recalled_before_it_can_be_abandoned` |
+| Adds a measure by mistake, or drops the only tested one | withdrawn with a reason the signer sees; gates reopen | `test_inputs::test_a_measure_added_by_mistake_is_withdrawn_and_the_signer_sees_it`, `test_withdrawing_the_only_tested_measure_reopens_the_gate` |
 
 ### Risk owner (signer)
 
@@ -329,7 +471,7 @@ The first version had 22 tests and 26 mutations. It covered the main gates and t
 | Signs a draft, or signs twice | 409 | `test_signoff::test_only_a_submitted_cycle_can_be_signed_and_only_once` |
 | Accepts without acknowledging an exception | 422 listing them | `test_signoff::test_accepting_requires_acknowledging_every_exception` |
 | Accepts without attesting 9(4) and the 9(5) last subparagraph | 422 | `test_signoff::test_accepting_requires_the_signer_attestations` |
-| Empty or whitespace rationale | 422 | `test_signoff::test_a_rationale_is_required` |
+| Empty or whitespace rationale | 422, at the API and in the service | `test_signoff::test_a_rationale_is_required`, `test_the_service_itself_refuses_a_blank_rationale` |
 | Rejects | back to the team; the same signer may judge the fixed version | `test_signoff::test_a_rejection_goes_back_and_the_same_signer_judges_the_new_version` |
 | Sets an earlier review, or tries a later one | earlier allowed, later refused | `test_signoff::test_an_earlier_review_can_be_set_but_not_a_later_one` |
 | Accepts after the catalogue or purpose changed | gaps rechecked; refused | `test_signoff::test_acceptance_rechecks_gaps_that_arise_after_submission` |
@@ -351,11 +493,74 @@ The first version had 22 tests and 26 mutations. It covered the main gates and t
 | Threat or mistake | What happens | Test |
 |---|---|---|
 | Another tenant's id | 404, not 403 | `test_security::test_another_tenant_finds_nothing` |
-| Missing or invalid identity | 401 | `test_security::test_a_request_without_a_valid_identity_is_refused` |
 | Auditor writes | 403; reads allowed | `test_security::test_auditors_read_everything_and_change_nothing` |
 | Write not logged, or read logged | every write logged, reads not | `test_security::test_every_write_is_in_the_trail_and_reads_are_not` |
 | Guessable ids | random ids | `test_security::test_ids_reveal_nothing_about_other_tenants` |
-| Audit event edited or deleted | verify names the first broken event | `test_security::test_the_audit_chain_detects_an_edited_or_deleted_event` |
+| Audit event edited or deleted | verify names the first broken event | `test_security::test_the_audit_chain_detects_an_edited_or_deleted_event`, `test_a_deleted_event_breaks_the_chain` |
+| Event deleted, later events renumbered and resealed | the broken link shows it | `test_security::test_a_deleted_event_shows_even_when_the_rest_are_renumbered_and_resealed` |
+| Event deleted, later events relinked and resealed | the gap in numbering shows it | `test_security::test_a_deleted_event_shows_as_a_gap_when_the_rest_are_relinked_and_resealed` |
+| Last events of the trail deleted | a head kept elsewhere shows it | `test_security::test_a_trail_cut_short_shows_against_a_kept_head` |
+| Trail rewritten from a point on (renumbered, relinked, resealed) | self-consistent; only a head kept from after that point shows it | `test_security::test_a_trail_rewritten_from_a_point_on_shows_only_against_a_kept_head` |
+
+### Two people at the same moment
+
+| Race | What happens | Test |
+|---|---|---|
+| Two people open a cycle for one system | one cycle; the other gets 409 | `test_concurrency::test_two_people_opening_a_cycle_at_once_get_one` |
+| Two risk owners sign at once | one sign-off; the other gets 409 | `test_concurrency::test_two_signers_at_once_sign_once` |
+| Several people write at once | one unbroken audit chain | `test_concurrency::test_writes_at_once_keep_one_unbroken_audit_chain` |
+| An edit races a submission | the edit is refused, never slipped in | `test_concurrency::test_an_edit_racing_a_submission_is_refused_not_slipped_in` |
+| Reads during writes | never fail | `test_concurrency::test_reading_while_others_write_never_fails` |
+| Many people through the API | all served, state consistent | `test_concurrency::test_the_api_serves_people_at_once` |
+| The audit write fails halfway | the whole change is undone | `test_inputs::test_a_write_that_fails_halfway_leaves_nothing_behind` |
+
+### Signing in
+
+| Attempt | What happens | Test |
+|---|---|---|
+| No token, Basic auth, or identity headers | 401; the law text stays public | `test_tokens::test_the_law_text_is_public_and_everything_else_needs_a_token` |
+| 13 kinds of bad token | 401 | `test_tokens::test_a_token_that_does_not_verify_is_refused` |
+| `alg: none`, or HS256 keyed with the public key | 401 | `test_tokens::test_unsigned_tokens_and_the_public_key_as_a_secret_are_refused` |
+| Headers naming another organisation | ignored; the token decides | `test_tokens::test_the_organisation_comes_from_the_token_not_from_headers` |
+| Valid token, not a member | 403 | `test_tokens::test_a_valid_token_for_someone_outside_the_organisation_is_refused` |
+| Role claimed in the token | grants nothing | `test_tokens::test_a_role_claimed_in_the_token_grants_nothing` |
+| Normal use | signer is the token's subject | `test_tokens::test_signing_works_end_to_end_with_tokens` |
+
+### People joining, changing role and leaving
+
+| Situation | What happens | Test |
+|---|---|---|
+| Someone leaves | refused on their next request | `test_people::test_someone_who_leaves_is_refused_on_their_next_request` |
+| Removed between signing in and writing | the write checks again and is refused | `test_people::test_access_is_checked_again_inside_each_request` |
+| Demoted between signing in and signing | the sign-off is refused | `test_people::test_a_role_change_applies_to_a_request_already_under_way` |
+| Their earlier work | stays valid; release still possible | `test_people::test_the_work_and_signatures_of_people_who_left_stay_valid` |
+| Signer leaves mid-review | another risk owner takes over | `test_people::test_another_risk_owner_takes_over_a_review_from_someone_who_left` |
+| Risk owner demoted | cannot sign from the next request | `test_people::test_a_demoted_risk_owner_cannot_sign_from_their_next_request` |
+| Someone returns in a new role | still a contributor to what they prepared | `test_people::test_someone_who_returns_still_counts_as_a_contributor` |
+| A new colleague with the same name | a different person | `test_people::test_a_new_colleague_with_the_same_name_is_a_different_person` |
+| Non-admin manages people; admin changes own access | 403 | `test_people::test_only_admins_manage_people_and_never_their_own_access` |
+| Admin does risk work or signs | 403 | `test_people::test_admins_manage_people_but_do_no_risk_work` |
+| Any membership change | in the trail, before and after | `test_people::test_every_change_of_membership_is_in_the_trail` |
+
+### Bad input and repeated corrections
+
+| Input or mistake | What happens | Test |
+|---|---|---|
+| `null` for a required field | 422; nothing changes | `test_inputs::test_an_explicit_null_cannot_blank_a_required_field` |
+| A correction that is refused | nothing changes, nothing logged | `test_inputs::test_a_refused_correction_changes_nothing_and_logs_nothing` |
+| Retire, void or withdraw twice; residual on a retired risk | 409; first reason stands | `test_inputs::test_retired_withdrawn_and_voided_are_final` |
+| Infinity, NaN, 1e999, a 400-digit count | 422 | `test_inputs::test_numbers_must_be_finite` |
+| Threshold outside [0, 1]; confidence 0.5 or below the policy | 422 | `test_inputs::test_the_test_gate_cannot_be_made_trivial` |
+| `true` or `"3"` as a score; `"yes"` as a boolean | 422 | `test_inputs::test_integers_and_booleans_are_not_guessed` |
+| Whitespace-only text anywhere a gate reads it | 422 | `test_inputs::test_blank_text_satisfies_nothing` |
+| Decomposed Unicode; control characters | normalised; refused | `test_inputs::test_text_is_normalised_and_control_characters_refused` |
+| 5 MB title; 100,000 links | 422 | `test_inputs::test_sizes_are_bounded` |
+| Duplicate harms or links | stored once | `test_inputs::test_duplicates_are_stored_once` |
+| Replaying one cycle's hash on another | 409 | `test_inputs::test_a_reviewed_hash_binds_one_cycle` |
+| Changing anything the signer judges | the hash moves | `test_inputs::test_the_content_hash_moves_with_every_judged_field` |
+| A near-miss version string | 409 | `test_inputs::test_release_versions_match_exactly` |
+| Release while a new cycle is open | allowed on the current approval | `test_inputs::test_a_release_stays_possible_while_a_new_cycle_is_open` |
+| Review in 0 or −3 days | 422 | `test_inputs::test_reviews_cannot_be_set_to_zero_or_the_past` |
 
 ### PostgreSQL: what holds whoever connects
 
@@ -381,34 +586,40 @@ The data rules:
 - A cycle moves only along the workflow.
 - A cycle keeps the fields it was opened with.
 - A release needs an approved cycle for that version.
+- A sign-off lands only on a submitted cycle.
+- A link is replaced only while the cycle is editable.
+- Numbers are finite, and proportions lie between 0 and 1.
+- A cycle is abandoned only while editable, and with a reason.
+- Membership stays inside its tenant, and roles are a closed list.
 
-That is 17 tests in [`tests/test_postgres.py`](tests/test_postgres.py). They are skipped if no local server is reachable.
+That is 22 tests in [`tests/test_postgres.py`](tests/test_postgres.py). They, and the PostgreSQL runs of every API test, are skipped if no local server is reachable.
 
-### What the tests do not cover
+### What the tests still do not cover
 
-- **Concurrency.**
-  - Two signers acting at the same moment.
-  - Two cycles opened at once in the in-memory store; in SQL the unique index prevents this.
-- **The service writing to Postgres.** The service keeps data in memory, and the schema is tested separately.
-- **Real authentication**, such as token verification.
-- **People and lifecycle events:**
-  - a signer leaving the organisation;
-  - a system being decommissioned;
-  - one risk shared across several systems.
-- **Clock skew**, and very large inputs.
+- **Load.** The races prove correctness, not throughput. Writes for one tenant are serialized, which is simple and safe, but a very large tenant would need finer locks (per system or per cycle).
+- **Several app servers against one database.** The advisory lock covers it in principle, but the tests run one process. The memory store is for one process only.
+- **Losing the database mid-request.** Rollback is PostgreSQL's own, and no test kills a connection.
+- **Key rotation.** Keys are configured, not fetched from the provider's JWKS URL. Rotation is a redeploy.
+- **Directory sync.** Members are managed in the app. There is no SCIM feed from the organisation's directory, so someone removed there stays a member here until an admin acts. Their tokens still stop working at expiry.
+- **Clock skew between servers.** There is one clock per process. The token leeway is 30 seconds.
+- **Erasure.** A person's subject id stays in the audit trail for the 10 years of Article 18. A request to erase it would need a pseudonymised trail.
+- **Lifecycle events not modelled:** a system being decommissioned, and one risk shared across several systems.
 
-## 7. Mutation testing
+## 8. Mutation testing
 
 `mutate.py` breaks each rule in turn and runs the test named for it. A mutation counts as caught only if that test fails on an assertion. An error during setup does not count, because a test that fails for the wrong reason proves nothing.
 
 | Where the rule lives | Mutations |
 |---|---|
-| `art9/workflow.py` (gates, sign-off) | 33 |
-| `art9/service.py` (corrections, lifecycle, access) | 21 |
-| `schema.sql` (RLS, foreign keys, triggers, checks) | 19 |
-| `art9/model.py` (bound, latest result, attention items) | 8 |
-| `art9/api.py`, `art9/audit.py` | 4 |
-| **Total caught** | **85 / 85** |
+| `art9/workflow.py` (gates, sign-off, abandoning) | 38 |
+| `art9/service.py` (corrections, lifecycle, membership, access) | 38 |
+| `schema.sql` (RLS, foreign keys, triggers, checks) | 29 |
+| `art9/model.py` (bound, latest result, attention items) | 9 |
+| `art9/api.py` (input rules) | 9 |
+| `art9/store.py` (locks, rollback, PostgreSQL flush) | 8 |
+| `art9/auth.py` (token checks) | 6 |
+| `art9/audit.py` (hash, links, numbering) | 4 |
+| **Total caught** | **141 / 141** |
 
 **What earlier runs found**
 
@@ -419,13 +630,21 @@ That is 17 tests in [`tests/test_postgres.py`](tests/test_postgres.py). They are
   - The rationale check was hidden by pydantic's `min_length`. Added a whitespace-only rationale case.
   - The release-ready check was hidden by the version check. Added a release of the right version during an overdue review.
   - Two SQL trigger mutations broke the test fixture instead of the rule. They were rewritten so the mutation moves the trigger to another table, and the rule alone is removed.
+- **Third version (this review), 3 survivors of 139. Fixing them turned up one more, and 2 mutations were added: 141 / 141 now.**
+  - **Role change mid-request.** Membership is checked again inside every unit, but no test changed a role between signing in and writing. Only removal was tested. Added a test where a risk owner is demoted just before their sign-off is written.
+  - **Audit link check.** Deleting an event was already caught by the numbering, so the link check had no test of its own. The same was true the other way round. Added two forged trails: one renumbered and resealed, which only the link check catches, and one relinked and resealed, which only the numbering catches. A third forgery shows what no internal check can see, a trail rewritten from some point on, which only a head kept elsewhere reveals.
+  - **Non-finite numbers in SQL.** The database test sent a non-finite estimate and bound together, so the bound's check hid the estimate's. Each column is now tested on its own.
+- **Removed as unprovable.** Some checks were duplicated inside the service, behind an earlier check that always fires first. Their mutations survive by design. They were removed, so every remaining rule has a test that fails without it:
+  - the service's own finite-number check, behind the API's;
+  - the active check in `who()`, behind the unit's;
+  - the PostgreSQL optimistic `AND state = …` check, behind the advisory lock.
 
-## 8. Limits and next steps
+## 9. Limits and next steps
 
-1. **Storage.**
-   - The slice keeps data in memory. `schema.sql` is the production model and is tested on its own.
-   - Next: a repository layer over it, with `app.tenant_id` set per transaction.
-2. **Identity.** Comes from headers here. In production it comes from the verified token, and the role from the organisation's directory.
+1. **Scale.** Writes for one tenant are serialized. That is simple and safe at the size of a risk team, but a very large tenant would need finer locks, per system or per cycle.
+2. **Identity.**
+   - Keys are configured from a JWKS file, not fetched from the provider's URL, so rotating keys means a redeploy.
+   - Members are managed in the app, with no SCIM sync from the organisation's directory.
 3. **Four eyes in SQL.** Four-eyes is enforced in the service, not in SQL. A trigger could compare the signer with the actors in `audit_event` for the cycle.
 4. **9(2)(c), wider reading.** Periodic reviews are not forced to look at post-market monitoring data.
 5. **Article 73.**
@@ -440,8 +659,10 @@ That is 17 tests in [`tests/test_postgres.py`](tests/test_postgres.py). They are
 8. **Annex IV export.** `/record` returns the cycle and its trail, but not an Annex IV point 5 document.
 9. **Training under 9(5)(c).** Not a measure kind of its own.
 10. **Retention.** Evidence files would go to object storage under a 10-year retention lock (Art. 18); here, evidence is a URI.
+11. **Anchoring the trail.** `verify` accepts a head kept elsewhere, but the system does not publish one itself. Each sign-off could carry the current head, or the head could be sent to the customer or a timestamping service on a schedule.
+12. **Releases.** The same version can be released twice. That gives two release records, which is accurate if it really was shipped twice.
 
-## 9. How to run
+## 10. How to run
 
 ```bash
 cd ~/modulos-art9 && uv run pytest -q
@@ -451,7 +672,17 @@ cd ~/modulos-art9 && uv run pytest -q
 cd ~/modulos-art9 && uv run python mutate.py
 ```
 
-The PostgreSQL tests need a local server reachable through `psql`. They create and drop their own database and role.
+The PostgreSQL tests need a local server reachable through `psql`. They create and drop their own database and role. Without one, the PostgreSQL runs are skipped and the memory runs still go.
+
+To serve the API:
+
+```bash
+cd ~/modulos-art9 && ART9_DATABASE_URL=postgresql://... ART9_JWKS_FILE=jwks.json ART9_ISSUER=https://id.example.com ART9_AUDIENCE=art9 uv run --with uvicorn uvicorn art9.api:app
+```
+
+- `ART9_DATABASE_URL` is optional. Without it, the data is kept in memory.
+- Without `ART9_JWKS_FILE`, every request is refused.
+- The database role should own nothing, so that row-level security applies to it.
 
 ## Sources
 

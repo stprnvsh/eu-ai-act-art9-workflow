@@ -24,6 +24,7 @@ class State(StrEnum):
     CHANGES_REQUESTED = "changes_requested"
     APPROVED = "approved"
     SUPERSEDED = "superseded"
+    ABANDONED = "abandoned"  # closed without sign-off, with a reason: opened by mistake or overtaken by events
 
 
 EDITABLE = {State.DRAFT, State.CHANGES_REQUESTED}
@@ -76,12 +77,30 @@ class Setting(StrEnum):
     REAL_WORLD = "real_world"  # 9(7), Article 60
 
 
+class Role(StrEnum):
+    ADMIN = "admin"  # manages who belongs to the organisation and in which role; no risk work
+    PREPARER = "preparer"
+    RISK_OWNER = "risk_owner"  # sets acceptance criteria and signs off
+    AUDITOR = "auditor"  # reads everything, changes nothing
+
+
+@dataclass
+class Member:
+    """A person in the organisation. user_id is the identity provider's stable subject, never a name or e-mail."""
+
+    user_id: str
+    name: str
+    role: Role
+    active: bool = True
+
+
 @dataclass(frozen=True)
 class RiskPolicy:
     """The tenant's risk acceptance criteria. Each cycle keeps the criteria it opened with."""
 
     acceptable_score: int = 6  # likelihood x severity, each on 1..5 (Art. 3(2): probability and severity)
     review_interval_days: int = 365
+    min_confidence: float = 0.9  # 9(8): a test plan's confidence may not be lower, so a bound means something
 
 
 @dataclass
@@ -131,6 +150,11 @@ class Measure:
     description: str
     risk_ids: list[str]
     evidence_uri: str | None = None
+    withdrawn_reason: str | None = None  # added by mistake or dropped; the signer acknowledges it
+
+    @property
+    def active(self) -> bool:
+        return self.withdrawn_reason is None
 
 
 @dataclass
@@ -199,6 +223,16 @@ class SignOff:
 
 
 @dataclass
+class Release:
+    id: str
+    system_id: str
+    cycle_id: str
+    version: str
+    released_by: str
+    released_at: datetime
+
+
+@dataclass
 class Cycle:
     id: str
     tenant_id: str
@@ -214,6 +248,7 @@ class Cycle:
     submitted_by: str | None = None
     approved_at: datetime | None = None
     review_due: datetime | None = None
+    abandoned_reason: str | None = None
     vulnerable: VulnerableGroups | None = None
     risks: dict[str, Risk] = field(default_factory=dict)
     measures: dict[str, Measure] = field(default_factory=dict)
@@ -223,6 +258,9 @@ class Cycle:
 
     def active_risks(self) -> list[Risk]:
         return [r for r in self.risks.values() if r.active]
+
+    def active_measures(self) -> list[Measure]:
+        return [m for m in self.measures.values() if m.active]
 
     def latest_result(self, plan_id: str) -> TestResult | None:
         found = [r for r in self.results.values() if r.plan_id == plan_id and r.voided_reason is None]
@@ -239,6 +277,9 @@ class Cycle:
                 items.append({"id": r.id, "kind": "residual_above_acceptable", "reason": r.residual_justification})
             if r.design_infeasible_reason:
                 items.append({"id": r.id, "kind": "no_design_measure", "reason": r.design_infeasible_reason})
+        for m in self.measures.values():
+            if not m.active:
+                items.append({"id": m.id, "kind": "withdrawn_measure", "reason": m.withdrawn_reason})
         for p in self.plans.values():
             if p.withdrawn_reason is not None:
                 items.append({"id": p.id, "kind": "withdrawn_test", "reason": p.withdrawn_reason})
@@ -260,6 +301,8 @@ class Cycle:
     def content_hash(self) -> str:
         """Hash of everything a signer judges. Sign-off must name it, so they approve exactly what they read."""
         content = {
+            "cycle_id": self.id,
+            "system_id": self.system_id,
             "trigger": self.trigger,
             "trigger_ref": self.trigger_ref,
             "catalog_version": self.catalog_version,

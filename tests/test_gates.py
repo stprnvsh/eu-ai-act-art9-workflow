@@ -232,13 +232,29 @@ def test_a_high_risk_handled_without_design_needs_a_reason(api):
     r = risk(api, cid, "foreseeable_misuse", 3, 3, title="Scores reused for promotion decisions")
     m = api.post(f"/v1/cycles/{cid}/measures", {"kind": "deployer_information", "description": "IFU: not for promotion", "risk_ids": [r["id"]]})
     api.put(f"/v1/cycles/{cid}/measures/{m['id']}/evidence", {"evidence_uri": "doc:ifu-v4"})
-    api.put(f"/v1/cycles/{cid}/risks/{r['id']}/residual", {"likelihood": 2, "severity": 3})
+    api.put(f"/v1/cycles/{cid}/risks/{r['id']}/residual", {"likelihood": 3, "severity": 3, "justification": "Only deployers can prevent it"})
     assert [g["clause"] for g in api.gaps(cid) if r["id"] in g["detail"]] == ["9(5)(a)"]
 
     api.patch(f"/v1/cycles/{cid}/risks/{r['id']}", {"design_infeasible_reason": "Use outside the product; only the deployer controls it"})
     assert api.gaps(cid) == []
     items = api.get(f"/v1/cycles/{cid}")["attention_items"]
     assert {"id": r["id"], "kind": "no_design_measure", "reason": "Use outside the product; only the deployer controls it"} in items
+    assert {"id": r["id"], "kind": "residual_above_acceptable", "reason": "Only deployers can prevent it"} in items
+
+
+def test_information_alone_cannot_lower_a_residual(api):
+    """A disclaimer is not a mitigation: a lower residual needs a design or mitigation measure, which 9(6) has tested."""
+    cid, x = complete_cycle(api)
+    r = risk(api, cid, "foreseeable_misuse", 3, 3, title="Scores reused for promotion decisions",
+             design_infeasible_reason="Use outside the product")
+    m = api.post(f"/v1/cycles/{cid}/measures", {"kind": "deployer_information", "description": "IFU: not for promotion", "risk_ids": [r["id"]]})
+    api.put(f"/v1/cycles/{cid}/measures/{m['id']}/evidence", {"evidence_uri": "doc:ifu-v4"})
+    api.put(f"/v1/cycles/{cid}/risks/{r['id']}/residual", {"likelihood": 1, "severity": 1})
+    found = [g for g in api.gaps(cid) if r["id"] in g["detail"]]
+    assert [g["clause"] for g in found] == ["9(5)"] and "below inherent" in found[0]["detail"]
+
+    api.put(f"/v1/cycles/{cid}/measures/{x['ux']['id']}/risks", {"risk_ids": [x["misuse"]["id"], r["id"]]})
+    assert api.gaps(cid) == [], "the tested mitigation now stands behind the lower estimate"
 
 
 def test_a_design_measure_needs_no_reason(api):
